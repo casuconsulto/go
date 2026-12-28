@@ -112,8 +112,12 @@ func TestDisableExpiryHitsDelete(t *testing.T) {
 	if err := st.delete(l.Code); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.byName(l.Code); err != errNotFound {
-		t.Fatalf("deleted code resolves: %v", err)
+	got, err := st.byName(l.Code)
+	if err != nil || !got.Disabled {
+		t.Fatalf("tombstone must remain, disabled: %v %+v", err, got)
+	}
+	if _, err := st.create("https://example.com/new", "state-test", "oz", 0); err != errNameTaken {
+		t.Fatalf("tombstoned slug reissued: %v", err)
 	}
 	if err := st.delete(l.Code); err != errNotFound {
 		t.Fatalf("double delete: %v", err)

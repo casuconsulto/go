@@ -56,8 +56,8 @@ func validateTarget(raw string) error {
 	if raw == "" {
 		return errors.New("url is required")
 	}
-	if len(raw) > 4096 {
-		return errors.New("url is too long (4096 max)")
+	if len(raw) > 8192 {
+		return errors.New("url is too long (8192 max)")
 	}
 	for _, r := range raw {
 		if r <= ' ' || r == 0x7f {

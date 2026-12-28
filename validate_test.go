@@ -29,7 +29,7 @@ func TestValidateTarget(t *testing.T) {
 		}
 	}
 	long := "https://example.com/"
-	for len(long) <= 4096 {
+	for len(long) <= 8192 {
 		long += "a"
 	}
 	if err := validateTarget(long); err == nil {

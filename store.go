@@ -46,7 +46,8 @@ CREATE TABLE IF NOT EXISTS links (
   disabled    INTEGER NOT NULL DEFAULT 0,
   expires_at  INTEGER,
   hits        INTEGER NOT NULL DEFAULT 0,
-  last_hit_at INTEGER
+  last_hit_at INTEGER,
+  deleted_at  INTEGER
 );
 CREATE INDEX IF NOT EXISTS links_slug_idx ON links(slug);
 CREATE INDEX IF NOT EXISTS links_created_idx ON links(created_at DESC);
@@ -63,6 +64,8 @@ func openStore(path string) (*store, error) {
 	if _, err := db.Exec(schema); err != nil {
 		return nil, err
 	}
+	// tombstone column for dbs created before it existed
+	_, _ = db.Exec(`ALTER TABLE links ADD COLUMN deleted_at INTEGER`)
 	return &store{db: db}, nil
 }
 
@@ -207,11 +210,11 @@ func (s *store) list(q string, limit int) ([]*link, error) {
 	var err error
 	if q == "" {
 		rows, err = s.db.Query(`SELECT `+linkCols+
-			` FROM links ORDER BY created_at DESC, id DESC LIMIT ?`, limit)
+			` FROM links WHERE deleted_at IS NULL ORDER BY created_at DESC, id DESC LIMIT ?`, limit)
 	} else {
 		like := "%" + q + "%"
 		rows, err = s.db.Query(`SELECT `+linkCols+` FROM links
-			WHERE code LIKE ? OR slug LIKE ? OR url LIKE ?
+			WHERE deleted_at IS NULL AND (code LIKE ? OR slug LIKE ? OR url LIKE ?)
 			ORDER BY created_at DESC, id DESC LIMIT ?`, like, like, like, limit)
 	}
 	if err != nil {
@@ -239,7 +242,7 @@ func (s *store) update(code, rawURL string, slugSet bool, slug string,
 	}
 	defer tx.Rollback()
 	cur, err := scanLink(tx.QueryRow(
-		`SELECT `+linkCols+` FROM links WHERE code = ?`, code))
+		`SELECT `+linkCols+` FROM links WHERE code = ? AND deleted_at IS NULL`, code))
 	if err != nil {
 		return nil, err
 	}
@@ -293,8 +296,11 @@ func (s *store) update(code, rawURL string, slugSet bool, slug string,
 	return cur, nil
 }
 
+// delete tombstones the row: the code/slug stay issued forever and
+// can never be re-pointed at a different destination.
 func (s *store) delete(code string) error {
-	res, err := s.db.Exec(`DELETE FROM links WHERE code = ?`, code)
+	res, err := s.db.Exec(`UPDATE links SET deleted_at = ?, disabled = 1
+		WHERE code = ? AND deleted_at IS NULL`, time.Now().Unix(), code)
 	if err != nil {
 		return err
 	}
