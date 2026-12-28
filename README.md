@@ -2,9 +2,10 @@
 
 go is oz's url minifier: short links under `go.casuconsulto.click`.
 paste a long url, get back a short one you can actually send
-somewhere. the canonical host is reserved; the service currently
-runs at the preview host, `go.preview.casuconsulto.click`, and the
-flip to canonical is oz's call.
+somewhere. canonical is live at `go.casuconsulto.click`; a separate
+preview instance runs at `go.preview.casuconsulto.click` with its
+own database, passkeys, and agent token — links created there are
+disposable and never migrate to canonical.
 
 every link gets two names. the first is a generated 8-character
 base62 id, the same short-id pattern la.playa uses for tracks
@@ -62,22 +63,37 @@ configuration, all by environment:
 - `CASU_UI_PASSCODE_HASH` — sha256 hex of the management passcode
 - `GO_AGENT_TOKEN` — create-only bearer token for tacitus
 - `GO_ORIGINS` — comma-separated origins allowed for passkey ceremonies
+- `GO_PUBLIC_BASE` — resolve base used in returned link urls
+  (`https://go.casuconsulto.click` canonical, preview host on preview)
+- `GO_API_PREFIX` — api-host prefix this instance serves
+  (`/go` canonical, `/go-preview` preview)
 - `GO_TOKEN_FILE` — deploy token file served at `/.deploy-token`
 - `GO_IDLE_EXIT_SECONDS` — idle exit for socket activation
 
 ## api
 
-management endpoints need a session cookie, except create, which
-also accepts the agent token:
+two surfaces, same handlers and auth. on the go host under
+`/api/`, and on the api host under the estate prefix
+`https://api.casuconsulto.click/go/...` (preview instance:
+`/go-preview/...`). management endpoints need oz's session
+cookie, except create, which also accepts the create-only agent
+token (`Authorization: Bearer …`). the agent token can create
+and nothing else, on either surface.
 
-- `POST /api/links` `{url, slug?, expires_at?}` — create; returns
-  the link with both `id_url` and `slug_url`
-- `GET /api/links?q=` — list and search
-- `PATCH /api/links/{code}` — edit url, slug, disabled, expiry
-- `DELETE /api/links/{code}` — delete
-- `GET /{code}` or `GET /{slug}` — public 302 redirect
-- `GET /healthz` — liveness and whether auth is configured
-- `GET /api/auth` — auth summary for doctor probes
+| route (api host) | go-host twin | auth | does |
+|---|---|---|---|
+| `POST /go/links` | `POST /api/links` | agent token or session | create `{url, slug?, expires_at?}` → `201` with both `id_url` and `slug_url` (go-host urls) |
+| `GET /go/links?q=` | `GET /api/links?q=` | session | list and search |
+| `GET /go/links/{code}` | `GET /api/links/{code}` | session | inspect one link by code or slug |
+| `PATCH /go/links/{code}` | `PATCH /api/links/{code}` | session | edit url, slug, disabled, expiry |
+| `DELETE /go/links/{code}` | `DELETE /api/links/{code}` | session | delete (tombstone; name never reused) |
+| `GET /go/healthz` | `GET /healthz` | public | liveness + auth configured |
+| `GET /go/api/auth` | `GET /api/auth` | public | auth summary for doctor probes |
+
+resolving is not an api route: `GET go.casuconsulto.click/{code}`
+(or slug) is the public 302, and the api host never redirects.
+`casu go create <url> [--slug S]` rides the api surface with the
+agent token.
 
 only http and https destinations are accepted. urls with embedded
 credentials, local or private hosts, and this service's own hosts
@@ -92,7 +108,7 @@ go test ./...
 the suite covers code minting and shared-namespace collisions,
 slug and url validation, byte-exact query-plus-fragment
 round-tripping through create and resolve, auth gating and agent
-token scope, disable/expiry/click counting, and a synthetic
+token scope on both surfaces, disable/expiry/click counting, and a synthetic
 passkey register-and-login ceremony. `tests/contract.sh` runs the
 same create-resolve-disable round trip against a live instance.
 

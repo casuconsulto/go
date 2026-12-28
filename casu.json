@@ -1,13 +1,20 @@
 {
   "name": "go",
   "type": "service",
-  "tier": "preview-only",
+  "tier": "external",
   "canonical_host": "go.casuconsulto.click",
   "preview_host": "go.preview.casuconsulto.click",
   "index": "index.md",
   "plugin": "casu-plugin.js",
-  "interfaces": [{ "kind": "http-api" }],
-  "mcp": { "endpoint": null, "status": "none" },
+  "interfaces": [
+    {
+      "kind": "http-api"
+    }
+  ],
+  "mcp": {
+    "endpoint": null,
+    "status": "none"
+  },
   "embed": {
     "web": true,
     "entry": "public/index.html",
@@ -17,8 +24,8 @@
     "identity": {
       "title": "go",
       "description": "oz's short links: go.casuconsulto.click.",
-      "canonical_url": "https://go.preview.casuconsulto.click/",
-      "image": "https://go.preview.casuconsulto.click/og.png",
+      "canonical_url": "https://go.casuconsulto.click/",
+      "image": "https://go.casuconsulto.click/og.png",
       "image_alt": "the word go in green terminal type with a short link under it",
       "favicon": "/favicon.svg",
       "manifest": "/manifest.webmanifest",
@@ -28,12 +35,16 @@
   },
   "tests": "tests/ + *_test.go",
   "proof": {
-    "deploy_envs": ["preview"],
-    "route": "driver preview deploy, token observed live at /.deploy-token, /healthz, og.png, management 401 unauthenticated, create-resolve-disable round trip on example.com; oz eyeball + passkey enrollment owed"
+    "deploy_envs": [
+      "preview",
+      "service"
+    ],
+    "route": "driver service deploy to go.casuconsulto.click + preview redeploy, token observed live at /.deploy-token on both, /healthz, og.png, management 401 unauthenticated; oz eyeball + canonical passkey enrollment owed"
   },
   "debt": [
-    "canonical flip is oz's call; no canonical dns or caddy snippet exists",
+    "oz passkey enrollment on canonical rp (passcode login, then enroll); preview rp separate",
     "link db backup route if links accumulate",
-    "infra viewer tenant wiring if the casu stub lane left it as debt"
+    "static fallback snapshot: regenerating from the prod db writes targets into static/ in git \u2014 snapshot refresh needs a private/redacted route before it runs against prod data",
+    "casu go disable unwired (oz session only); infra CASU_GO_URL live panel env lands on next infra deploy"
   ]
 }

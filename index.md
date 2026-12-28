@@ -1,8 +1,9 @@
 # go — index
 
-agents: read this first. oz's url minifier, preview-only at
-go.preview.casuconsulto.click; canonical go.casuconsulto.click is
-reserved in the manifest only, flip is oz's call. spec in
+agents: read this first. oz's url minifier, canonical live at
+go.casuconsulto.click; preview instance at
+go.preview.casuconsulto.click is separate (own db/passkeys/token,
+disposable links). spec in
 ~/workspace/specs (go minifier), provenance twin beside it.
 
 - README.md: front door — what it is, run it, api, tests, layout.
@@ -12,7 +13,10 @@ reserved in the manifest only, flip is oz's call. spec in
   create-scoped agent token.
 - public/: embedded management page (panes: new/links/settings),
   vendored casu themes/fonts, og card.
-- deploy: deploy-budget registry entry `go`, preview channel,
-  socket-activated on cloudzy :8153. db + passkeys in data/ on box.
-- first real link waits for oz's prod flip; preview proof links are
-  example.com only and get disabled after proof.
+- api: api.casuconsulto.click/go/... (preview /go-preview/...),
+  same handlers/auth, agent token create-only, no resolve there.
+- deploy: deploy-budget registry entry `go`, service + preview
+  channels, socket-activated on ec2 (canonical :8154, preview
+  :8153). db + passkeys in data/ per instance on box.
+- preview proof links are example.com only; never create real
+  links on preview.

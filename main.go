@@ -30,10 +30,12 @@ import (
 var publicFS embed.FS
 
 type server struct {
-	store     *store
-	auth      *auth
-	tokenFile string
-	limiter   *rateLimiter
+	store      *store
+	auth       *auth
+	tokenFile  string
+	limiter    *rateLimiter
+	publicBase string // canonical resolve base for link urls
+	apiPrefix  string // api-host prefix (/go, /go-preview); "" = none
 }
 
 func envOr(key, def string) string {
@@ -73,43 +75,16 @@ func main() {
 			store:        astore,
 			storeErr:     aerr,
 		},
-		tokenFile: envOr("GO_TOKEN_FILE", ".deploy-token"),
-		limiter:   newRateLimiter(),
+		tokenFile:  envOr("GO_TOKEN_FILE", ".deploy-token"),
+		limiter:    newRateLimiter(),
+		publicBase: strings.TrimSuffix(os.Getenv("GO_PUBLIC_BASE"), "/"),
+		apiPrefix:  envOr("GO_API_PREFIX", "/go"),
+	}
+	if s.apiPrefix != "/go" && s.apiPrefix != "/go-preview" {
+		log.Fatalf("GO_API_PREFIX must be /go or /go-preview, got %q", s.apiPrefix)
 	}
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", s.healthz)
-	mux.HandleFunc("GET /.deploy-token", s.deployToken)
-	mux.HandleFunc("GET /robots.txt", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/plain")
-		_, _ = w.Write([]byte("User-agent: *\nDisallow: /\n"))
-	})
-	// auth
-	mux.HandleFunc("GET /login", s.page)
-	mux.HandleFunc("GET /api/auth", s.authStatus)
-	mux.HandleFunc("POST /api/auth", s.passcodeLogin)
-	mux.HandleFunc("POST /api/auth/logout", s.logout)
-	mux.HandleFunc("POST /api/auth/passkey", s.passkey)
-	// management api (session; agent token on create only)
-	mux.HandleFunc("POST /api/links", s.createLink)
-	mux.HandleFunc("GET /api/links", s.listLinks)
-	mux.HandleFunc("PATCH /api/links/{code}", s.updateLink)
-	mux.HandleFunc("DELETE /api/links/{code}", s.deleteLink)
-	// static assets + management page
-	sub, err := fs.Sub(publicFS, "public")
-	if err != nil {
-		log.Fatal(err)
-	}
-	files := http.FileServer(http.FS(sub))
-	for _, p := range []string{"/app.js", "/styles.css", "/themes.css",
-		"/fonts.css", "/og.png", "/favicon.svg", "/manifest.webmanifest"} {
-		mux.Handle("GET "+p, files)
-	}
-	mux.Handle("GET /fonts/", files)
-	mux.Handle("GET /assets/", http.StripPrefix("/assets", files))
-	mux.HandleFunc("GET /{$}", s.page)
-	// public resolve: one segment, code or slug
-	mux.HandleFunc("GET /{name}", s.resolve) // GET patterns also serve HEAD
+	mux := s.routes()
 
 	var lastActivity atomic.Int64
 	lastActivity.Store(time.Now().Unix())
@@ -148,6 +123,64 @@ func main() {
 	log.Printf("go listening on %s", ln.Addr())
 	srv := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second}
 	log.Fatal(srv.Serve(ln))
+}
+
+// routes is the whole surface: management page + resolve on the
+// go host, and the same management handlers under the api-host
+// prefix (api.casuconsulto.click/go/... canonical,
+// /go-preview/... preview; caddy routes the prefix here with no
+// strip, estate pattern). the api surface is an adapter over the
+// same handlers/core — same auth scoping (agent token create-only
+// by route, everything else oz session), same validation, rate
+// limits, tombstones. resolve deliberately does not live on the
+// api host: short links resolve on the go host only.
+func (s *server) routes() *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", s.healthz)
+	mux.HandleFunc("GET /.deploy-token", s.deployToken)
+	mux.HandleFunc("GET /robots.txt", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write([]byte("User-agent: *\nDisallow: /\n"))
+	})
+	// auth
+	mux.HandleFunc("GET /login", s.page)
+	mux.HandleFunc("GET /api/auth", s.authStatus)
+	mux.HandleFunc("POST /api/auth", s.passcodeLogin)
+	mux.HandleFunc("POST /api/auth/logout", s.logout)
+	mux.HandleFunc("POST /api/auth/passkey", s.passkey)
+	// management api (session; agent token on create only)
+	mux.HandleFunc("POST /api/links", s.createLink)
+	mux.HandleFunc("GET /api/links", s.listLinks)
+	mux.HandleFunc("GET /api/links/{code}", s.getLink)
+	mux.HandleFunc("PATCH /api/links/{code}", s.updateLink)
+	mux.HandleFunc("DELETE /api/links/{code}", s.deleteLink)
+	// api-host surface: same handlers, estate prefix, no resolve
+	if s.apiPrefix != "" {
+		p := s.apiPrefix
+		mux.HandleFunc("GET "+p+"/healthz", s.healthz)
+		mux.HandleFunc("GET "+p+"/api/auth", s.authStatus)
+		mux.HandleFunc("POST "+p+"/links", s.createLink)
+		mux.HandleFunc("GET "+p+"/links", s.listLinks)
+		mux.HandleFunc("GET "+p+"/links/{code}", s.getLink)
+		mux.HandleFunc("PATCH "+p+"/links/{code}", s.updateLink)
+		mux.HandleFunc("DELETE "+p+"/links/{code}", s.deleteLink)
+	}
+	// static assets + management page
+	sub, err := fs.Sub(publicFS, "public")
+	if err != nil {
+		log.Fatal(err)
+	}
+	files := http.FileServer(http.FS(sub))
+	for _, p := range []string{"/app.js", "/styles.css", "/themes.css",
+		"/fonts.css", "/og.png", "/favicon.svg", "/manifest.webmanifest"} {
+		mux.Handle("GET "+p, files)
+	}
+	mux.Handle("GET /fonts/", files)
+	mux.Handle("GET /assets/", http.StripPrefix("/assets", files))
+	mux.HandleFunc("GET /{$}", s.page)
+	// public resolve: one segment, code or slug
+	mux.HandleFunc("GET /{name}", s.resolve) // GET patterns also serve HEAD
+	return mux
 }
 
 func securityHeaders(w http.ResponseWriter) {
@@ -250,6 +283,12 @@ func clientIP(r *http.Request) string {
 // --- resolve ---
 
 func (s *server) resolve(w http.ResponseWriter, r *http.Request) {
+	if r.Host == "api.casuconsulto.click" {
+		// api host carries api routes only; resolve lives on the
+		// go host. never an open redirector here.
+		writeErr(w, 404, "no such route")
+		return
+	}
 	name := r.PathValue("name")
 	if reserved[strings.ToLower(name)] || strings.Contains(name, ".") {
 		http.NotFound(w, r)
@@ -305,9 +344,12 @@ type linkView struct {
 }
 
 func (s *server) view(r *http.Request, l *link) linkView {
-	base := "https://" + r.Host
-	if !isHTTPS(r) {
-		base = "http://" + r.Host
+	base := s.publicBase
+	if base == "" {
+		base = "https://" + r.Host
+		if !isHTTPS(r) {
+			base = "http://" + r.Host
+		}
 	}
 	v := linkView{
 		Code: l.Code, Slug: l.Slug, URL: l.URL, CreatedAt: l.CreatedAt,
@@ -407,6 +449,24 @@ func (s *server) listLinks(w http.ResponseWriter, r *http.Request) {
 		out = append(out, s.view(r, l))
 	}
 	writeJSON(w, 200, map[string]any{"links": out})
+}
+
+// getLink inspects one link by code or slug. session only, like
+// list: the agent token cannot read link state back.
+func (s *server) getLink(w http.ResponseWriter, r *http.Request) {
+	if !s.requireSession(w, r) {
+		return
+	}
+	l, err := s.store.byName(r.PathValue("code"))
+	if err == errNotFound {
+		writeErr(w, 404, "no such link")
+		return
+	}
+	if err != nil {
+		writeErr(w, 500, "store error")
+		return
+	}
+	writeJSON(w, 200, s.view(r, l))
 }
 
 type updateReq struct {

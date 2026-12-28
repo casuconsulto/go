@@ -29,20 +29,12 @@ func testServer(t *testing.T) (*server, http.Handler) {
 			origins:      originAllowlist("https://go.preview.casuconsulto.click"),
 			store:        astore,
 		},
-		tokenFile: filepath.Join(t.TempDir(), ".deploy-token"),
-		limiter:   newRateLimiter(),
+		tokenFile:  filepath.Join(t.TempDir(), ".deploy-token"),
+		limiter:    newRateLimiter(),
+		publicBase: "https://go.casuconsulto.click",
+		apiPrefix:  "/go",
 	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", s.healthz)
-	mux.HandleFunc("GET /api/auth", s.authStatus)
-	mux.HandleFunc("POST /api/auth", s.passcodeLogin)
-	mux.HandleFunc("POST /api/auth/passkey", s.passkey)
-	mux.HandleFunc("POST /api/links", s.createLink)
-	mux.HandleFunc("GET /api/links", s.listLinks)
-	mux.HandleFunc("PATCH /api/links/{code}", s.updateLink)
-	mux.HandleFunc("DELETE /api/links/{code}", s.deleteLink)
-	mux.HandleFunc("GET /{name}", s.resolve)
-	return s, mux
+	return s, s.routes()
 }
 
 func req(handler http.Handler, method, path, body string, headers map[string]string) *httptest.ResponseRecorder {
@@ -194,8 +186,8 @@ func TestResolveStatesAndClickCounting(t *testing.T) {
 	if w := req(h, "GET", "/"+l.Code, "", nil); w.Code != 410 {
 		t.Fatalf("expired resolve: %d", w.Code)
 	}
-	// reserved names never resolve as links
-	if w := req(h, "GET", "/login", "", nil); w.Code != 404 {
+	// reserved names never resolve as links (/login is the page)
+	if w := req(h, "GET", "/admin", "", nil); w.Code != 404 {
 		t.Fatalf("reserved resolve: %d", w.Code)
 	}
 }
@@ -229,5 +221,84 @@ func TestHealthAndAuthStatus(t *testing.T) {
 	w = req(h, "GET", "/api/auth", "", nil)
 	if !strings.Contains(w.Body.String(), `"rp_id":"per-host"`) {
 		t.Fatalf("auth status: %s", w.Body)
+	}
+}
+
+// api-host surface (api.casuconsulto.click/go/...): same handlers,
+// agent token create-only by route, unauthenticated management
+// refused, returned urls point at the go host, and resolve does
+// not live on the api host.
+func TestAPISurfaceAuthAndCreateRoundTrip(t *testing.T) {
+	_, h := testServer(t)
+	apiReq := func(method, path, body string, headers map[string]string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		r.Host = "api.casuconsulto.click"
+		r.Header.Set("X-Forwarded-Proto", "https")
+		for k, v := range headers {
+			r.Header.Set(k, v)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	if w := apiReq("GET", "/go/healthz", "", nil); w.Code != 200 {
+		t.Fatalf("api healthz: %d", w.Code)
+	}
+	if w := apiReq("GET", "/go/links", "", nil); w.Code != 401 {
+		t.Fatalf("api unauth list: %d", w.Code)
+	}
+	if w := apiReq("POST", "/go/links", `{"url":"https://example.com/"}`, nil); w.Code != 401 {
+		t.Fatalf("api unauth create: %d", w.Code)
+	}
+	target := "https://example.com/api-test?x=1#frag=2"
+	w := apiReq("POST", "/go/links",
+		`{"url":`+jsonStr(target)+`,"slug":"api-test"}`, agentHeaders())
+	if w.Code != 201 {
+		t.Fatalf("api agent create: %d %s", w.Code, w.Body)
+	}
+	var created linkView
+	if err := json.Unmarshal(w.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if created.SlugURL != "https://go.casuconsulto.click/api-test" ||
+		created.IDURL != "https://go.casuconsulto.click/"+created.Code {
+		t.Fatalf("api create must return go-host urls: %+v", created)
+	}
+	// agent token stays create-only on this surface too
+	for _, tc := range []struct{ method, path, body string }{
+		{"GET", "/go/links", ""},
+		{"GET", "/go/links/" + created.Code, ""},
+		{"PATCH", "/go/links/" + created.Code, `{"disabled":true}`},
+		{"DELETE", "/go/links/" + created.Code, ""},
+	} {
+		if w := apiReq(tc.method, tc.path, tc.body, agentHeaders()); w.Code != 401 {
+			t.Fatalf("api agent %s %s not refused: %d", tc.method, tc.path, w.Code)
+		}
+	}
+	// resolve lives on the go host, byte-exact; not on the api host
+	w = req(h, "GET", "/api-test", "", nil)
+	if w.Code != 302 || w.Header().Get("Location") != target {
+		t.Fatalf("go-host resolve: %d %q", w.Code, w.Header().Get("Location"))
+	}
+	if w := apiReq("GET", "/api-test", "", nil); w.Code != 404 {
+		t.Fatalf("api-host resolve must 404: %d", w.Code)
+	}
+	if w := apiReq("GET", "/go", "", nil); w.Code != 404 {
+		t.Fatalf("api-host bare prefix must 404: %d", w.Code)
+	}
+	// session can inspect + disable through the api surface
+	lw := req(h, "POST", "/api/auth", `{"passcode":"test-passcode"}`, nil)
+	if lw.Code != 200 {
+		t.Fatalf("passcode login: %d %s", lw.Code, lw.Body)
+	}
+	sess := map[string]string{"Cookie": strings.Split(lw.Header().Get("Set-Cookie"), ";")[0]}
+	if w := apiReq("GET", "/go/links/"+created.Code, "", sess); w.Code != 200 {
+		t.Fatalf("api session get: %d %s", w.Code, w.Body)
+	}
+	if w := apiReq("PATCH", "/go/links/"+created.Code, `{"disabled":true}`, sess); w.Code != 200 {
+		t.Fatalf("api session disable: %d %s", w.Code, w.Body)
+	}
+	if w := req(h, "GET", "/api-test", "", nil); w.Code != 410 {
+		t.Fatalf("disabled resolve: %d", w.Code)
 	}
 }
