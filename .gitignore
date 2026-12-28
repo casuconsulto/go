@@ -1,0 +1,7 @@
+/go
+/data/
+*.db
+*.db-wal
+*.db-shm
+/.deploy-token
+.env

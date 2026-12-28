@@ -1,0 +1,39 @@
+{
+  "name": "go",
+  "type": "service",
+  "tier": "preview-only",
+  "canonical_host": "go.casuconsulto.click",
+  "preview_host": "go.preview.casuconsulto.click",
+  "index": "index.md",
+  "plugin": "casu-plugin.js",
+  "interfaces": [{ "kind": "http-api" }],
+  "mcp": { "endpoint": null, "status": "none" },
+  "embed": {
+    "web": true,
+    "entry": "public/index.html",
+    "image_asset": "public/og.png",
+    "favicon_asset": "public/favicon.svg",
+    "manifest_asset": "public/manifest.webmanifest",
+    "identity": {
+      "title": "go",
+      "description": "oz's short links: go.casuconsulto.click.",
+      "canonical_url": "https://go.preview.casuconsulto.click/",
+      "image": "https://go.preview.casuconsulto.click/og.png",
+      "image_alt": "the word go in green terminal type with a short link under it",
+      "favicon": "/favicon.svg",
+      "manifest": "/manifest.webmanifest",
+      "theme_color": "#0a0f14",
+      "twitter_card": "summary_large_image"
+    }
+  },
+  "tests": "tests/ + *_test.go",
+  "proof": {
+    "deploy_envs": ["preview"],
+    "route": "driver preview deploy, token observed live at /.deploy-token, /healthz, og.png, management 401 unauthenticated, create-resolve-disable round trip on example.com; oz eyeball + passkey enrollment owed"
+  },
+  "debt": [
+    "canonical flip is oz's call; no canonical dns or caddy snippet exists",
+    "link db backup route if links accumulate",
+    "infra viewer tenant wiring if the casu stub lane left it as debt"
+  ]
+}
