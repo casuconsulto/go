@@ -116,6 +116,9 @@ func TestDisableExpiryHitsDelete(t *testing.T) {
 	if err != nil || !got.Disabled {
 		t.Fatalf("tombstone must remain, disabled: %v %+v", err, got)
 	}
+	if got.URL != "" {
+		t.Fatalf("tombstone must purge target, kept %q", got.URL)
+	}
 	if _, err := st.create("https://example.com/new", "state-test", "oz", 0); err != errNameTaken {
 		t.Fatalf("tombstoned slug reissued: %v", err)
 	}

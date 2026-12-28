@@ -297,9 +297,10 @@ func (s *store) update(code, rawURL string, slugSet bool, slug string,
 }
 
 // delete tombstones the row: the code/slug stay issued forever and
-// can never be re-pointed at a different destination.
+// can never be re-pointed at a different destination. the target
+// is purged — a tombstone remembers the name, not where it pointed.
 func (s *store) delete(code string) error {
-	res, err := s.db.Exec(`UPDATE links SET deleted_at = ?, disabled = 1
+	res, err := s.db.Exec(`UPDATE links SET deleted_at = ?, disabled = 1, url = ''
 		WHERE code = ? AND deleted_at IS NULL`, time.Now().Unix(), code)
 	if err != nil {
 		return err
