@@ -1,14 +1,5 @@
 {
-  "generated_at": "2026-12-28 21:45 UTC",
-  "source_commit": "",
-  "links": [
-    {
-      "code": "96XzckqN",
-      "slug": "smoke",
-      "url": "https://example.com/a?x=1#frag",
-      "disabled": 0,
-      "expires_at": null,
-      "hits": 0
-    }
-  ]
+  "generated_at": "2026-12-28 21:46 UTC",
+  "source_commit": "7cbf5d2",
+  "links": []
 }
