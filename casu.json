@@ -9,11 +9,29 @@
   "interfaces": [
     {
       "kind": "http-api"
+    },
+    {
+      "kind": "casu-verb",
+      "verbs": [
+        "create",
+        "list",
+        "doctor"
+      ]
+    },
+    {
+      "kind": "mcp",
+      "endpoint": "https://mcp.casuconsulto.click/go"
     }
   ],
   "mcp": {
-    "endpoint": null,
-    "status": "none"
+    "endpoint": "https://mcp.casuconsulto.click/go",
+    "status": "live",
+    "tools": [
+      "go_create",
+      "go_list",
+      "go_doctor"
+    ],
+    "grant": "full only"
   },
   "embed": {
     "web": true,
@@ -45,6 +63,6 @@
     "oz passkey enrollment on canonical rp (passcode login, then enroll); preview rp separate",
     "link db backup route if links accumulate",
     "static fallback snapshot: regenerating from the prod db writes targets into static/ in git \u2014 snapshot refresh needs a private/redacted route before it runs against prod data",
-    "casu go disable unwired (oz session only); infra CASU_GO_URL live panel env lands on next infra deploy"
+    "casu/mcp disable+delete deliberately unwired: oz-session only, agent scope create + list-redacted"
   ]
 }

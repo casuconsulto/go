@@ -3,7 +3,8 @@
 // every link gets a generated 8-char base62 code (la.playa pattern)
 // plus an optional custom slug alias; both forms resolve to the same
 // destination and share state. creation and management are oz-only
-// (per-host passkey + passcode, or a create-scoped agent token);
+// (per-host passkey + passcode, or an agent token scoped to
+// create + redacted list);
 // resolving is public. targets are stored byte-exact so query and
 // fragment payloads round-trip untouched into the 302 Location.
 package main
@@ -130,8 +131,8 @@ func main() {
 // prefix (api.casuconsulto.click/go/... canonical,
 // /go-preview/... preview; caddy routes the prefix here with no
 // strip, estate pattern). the api surface is an adapter over the
-// same handlers/core — same auth scoping (agent token create-only
-// by route, everything else oz session), same validation, rate
+// same handlers/core — same auth scoping (agent token create +
+// list-redacted by route, everything else oz session), same validation, rate
 // limits, tombstones. resolve deliberately does not live on the
 // api host: short links resolve on the go host only.
 func (s *server) routes() *http.ServeMux {
@@ -148,7 +149,7 @@ func (s *server) routes() *http.ServeMux {
 	mux.HandleFunc("POST /api/auth", s.passcodeLogin)
 	mux.HandleFunc("POST /api/auth/logout", s.logout)
 	mux.HandleFunc("POST /api/auth/passkey", s.passkey)
-	// management api (session; agent token on create only)
+	// management api (session; agent token create + list-redacted)
 	mux.HandleFunc("POST /api/links", s.createLink)
 	mux.HandleFunc("GET /api/links", s.listLinks)
 	mux.HandleFunc("GET /api/links/{code}", s.getLink)
@@ -363,6 +364,46 @@ func (s *server) view(r *http.Request, l *link) linkView {
 	return v
 }
 
+// redactedLinkView is everything the agent token may read back:
+// codes, both short urls, state, clicks — never the target, not
+// even its host. enforcement is here, server-side: this struct
+// has no field a target could serialize into.
+type redactedLinkView struct {
+	Code      string `json:"code"`
+	Slug      string `json:"slug,omitempty"`
+	State     string `json:"state"` // active|disabled|expired|deleted
+	CreatedAt int64  `json:"created_at"`
+	CreatedBy string `json:"created_by"`
+	Disabled  bool   `json:"disabled"`
+	ExpiresAt int64  `json:"expires_at,omitempty"`
+	DeletedAt int64  `json:"deleted_at,omitempty"`
+	Hits      int64  `json:"hits"`
+	LastHitAt int64  `json:"last_hit_at,omitempty"`
+	IDURL     string `json:"id_url"`
+	SlugURL   string `json:"slug_url,omitempty"`
+	Redacted  bool   `json:"redacted"`
+}
+
+func (s *server) viewRedacted(r *http.Request, l *link) redactedLinkView {
+	full := s.view(r, l)
+	state := "active"
+	switch {
+	case l.DeletedAt > 0:
+		state = "deleted"
+	case l.Disabled:
+		state = "disabled"
+	case l.ExpiresAt > 0 && l.ExpiresAt <= time.Now().Unix():
+		state = "expired"
+	}
+	return redactedLinkView{
+		Code: l.Code, Slug: l.Slug, State: state,
+		CreatedAt: l.CreatedAt, CreatedBy: l.CreatedBy,
+		Disabled: l.Disabled, ExpiresAt: l.ExpiresAt,
+		DeletedAt: l.DeletedAt, Hits: l.Hits, LastHitAt: l.LastHitAt,
+		IDURL: full.IDURL, SlugURL: full.SlugURL, Redacted: true,
+	}
+}
+
 // requireSession gates management; cookie posts need same-origin.
 func (s *server) requireSession(w http.ResponseWriter, r *http.Request) bool {
 	if !s.auth.configured() {
@@ -432,27 +473,50 @@ func (s *server) createLink(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "store error")
 		return
 	}
+	if by == "agent" {
+		// agent scope never reads a target back, not even the one
+		// it just submitted: codes + short urls only.
+		writeJSON(w, 201, s.viewRedacted(r, l))
+		return
+	}
 	writeJSON(w, 201, s.view(r, l))
 }
 
+// listLinks: oz session gets full rows (targets included, it is
+// his ui); the agent token gets redacted rows only. search q
+// matches code/slug for the agent, code/slug/url for the session.
 func (s *server) listLinks(w http.ResponseWriter, r *http.Request) {
-	if !s.requireSession(w, r) {
+	if s.auth.configured() && s.auth.sessionOK(r) {
+		links, err := s.store.list(r.URL.Query().Get("q"), 200)
+		if err != nil {
+			writeErr(w, 500, "store error")
+			return
+		}
+		out := []linkView{}
+		for _, l := range links {
+			out = append(out, s.view(r, l))
+		}
+		writeJSON(w, 200, map[string]any{"links": out})
 		return
 	}
-	links, err := s.store.list(r.URL.Query().Get("q"), 200)
-	if err != nil {
-		writeErr(w, 500, "store error")
+	if s.auth.agentOK(r) {
+		links, err := s.store.listRedacted(r.URL.Query().Get("q"), 200)
+		if err != nil {
+			writeErr(w, 500, "store error")
+			return
+		}
+		out := []redactedLinkView{}
+		for _, l := range links {
+			out = append(out, s.viewRedacted(r, l))
+		}
+		writeJSON(w, 200, map[string]any{"links": out, "redacted": true})
 		return
 	}
-	out := []linkView{}
-	for _, l := range links {
-		out = append(out, s.view(r, l))
-	}
-	writeJSON(w, 200, map[string]any{"links": out})
+	s.requireSession(w, r) // writes the refusal
 }
 
-// getLink inspects one link by code or slug. session only, like
-// list: the agent token cannot read link state back.
+// getLink inspects one link by code or slug, target included.
+// session only: the agent token's read is the redacted list.
 func (s *server) getLink(w http.ResponseWriter, r *http.Request) {
 	if !s.requireSession(w, r) {
 		return

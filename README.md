@@ -22,9 +22,11 @@ only oz can create or manage links. resolving a link is public, but
 there is no public creation and this is not an open redirector.
 management sign-in is a passkey bound to the host itself, with a
 passcode as bootstrap and fallback. tacitus can also create links
-through a scoped agent token that works on the create endpoint and
-nothing else, so oz can paste a url in chat and get the short forms
-back.
+through a scoped agent token — create plus a redacted list
+(codes, both short urls, state, clicks; never a target, not
+even its host) and nothing else — so oz can paste a url in
+chat and get the short forms back. inspect, edit, disable, and
+delete stay oz-session only.
 
 targets are stored exactly as given. if the destination carries a
 query string or a fragment payload, both survive byte-exact into
@@ -61,7 +63,8 @@ configuration, all by environment:
 - `GO_AUTH_STORE` — enrolled passkeys json (default `data/passkeys.json`)
 - `GO_SECRET` — session and challenge signing secret
 - `CASU_UI_PASSCODE_HASH` — sha256 hex of the management passcode
-- `GO_AGENT_TOKEN` — create-only bearer token for tacitus
+- `GO_AGENT_TOKEN` — agent bearer token for tacitus, scoped
+  create + list-redacted by route
 - `GO_ORIGINS` — comma-separated origins allowed for passkey ceremonies
 - `GO_PUBLIC_BASE` — resolve base used in returned link urls
   (`https://go.casuconsulto.click` canonical, preview host on preview)
@@ -76,14 +79,17 @@ two surfaces, same handlers and auth. on the go host under
 `/api/`, and on the api host under the estate prefix
 `https://api.casuconsulto.click/go/...` (preview instance:
 `/go-preview/...`). management endpoints need oz's session
-cookie, except create, which also accepts the create-only agent
-token (`Authorization: Bearer …`). the agent token can create
-and nothing else, on either surface.
+cookie, except create and list, which also accept the agent
+token (`Authorization: Bearer …`). with the token, create
+returns the redacted view and list returns redacted rows —
+targets are never serialized to it, and list search matches
+code/slug only, never targets. inspect/edit/disable/delete
+are session-only on either surface.
 
 | route (api host) | go-host twin | auth | does |
 |---|---|---|---|
 | `POST /go/links` | `POST /api/links` | agent token or session | create `{url, slug?, expires_at?}` → `201` with both `id_url` and `slug_url` (go-host urls) |
-| `GET /go/links?q=` | `GET /api/links?q=` | session | list and search |
+| `GET /go/links?q=` | `GET /api/links?q=` | session (full) or agent token (redacted) | list and search; agent rows carry no target, q matches code/slug only |
 | `GET /go/links/{code}` | `GET /api/links/{code}` | session | inspect one link by code or slug |
 | `PATCH /go/links/{code}` | `PATCH /api/links/{code}` | session | edit url, slug, disabled, expiry |
 | `DELETE /go/links/{code}` | `DELETE /api/links/{code}` | session | delete (tombstone; name never reused) |
@@ -92,8 +98,11 @@ and nothing else, on either surface.
 
 resolving is not an api route: `GET go.casuconsulto.click/{code}`
 (or slug) is the public 302, and the api host never redirects.
-`casu go create <url> [--slug S]` rides the api surface with the
-agent token.
+surfaces over the same api core: `casu go create|list|doctor`
+in casu, and the casu-mcp `go` module (`go_create`, `go_list`,
+`go_doctor` at `mcp.casuconsulto.click/go`, full grant only) so
+a conversation can trigger it programmatically. neither is a
+second implementation; both ride the agent token scope above.
 
 only http and https destinations are accepted. urls with embedded
 credentials, local or private hosts, and this service's own hosts
@@ -108,7 +117,8 @@ go test ./...
 the suite covers code minting and shared-namespace collisions,
 slug and url validation, byte-exact query-plus-fragment
 round-tripping through create and resolve, auth gating and agent
-token scope on both surfaces, disable/expiry/click counting, and a synthetic
+token scope on both surfaces (create + list-redacted, target
+never serialized to the token, search is not an oracle), disable/expiry/click counting, and a synthetic
 passkey register-and-login ceremony. `tests/contract.sh` runs the
 same create-resolve-disable round trip against a live instance.
 

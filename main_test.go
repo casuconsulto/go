@@ -68,8 +68,11 @@ func TestFragmentQueryRoundTripByteExact(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &created); err != nil {
 		t.Fatal(err)
 	}
-	if created.URL != target {
-		t.Fatalf("stored url mutated:\n got %q\nwant %q", created.URL, target)
+	// agent create response is redacted: target never reads back,
+	// not even the one just submitted. storage exactness is proven
+	// by the resolve Location below.
+	if created.URL != "" || strings.Contains(w.Body.String(), "example.com") {
+		t.Fatalf("agent create leaked target: %s", w.Body)
 	}
 	if created.IDURL == "" || created.SlugURL == "" {
 		t.Fatalf("both urls must be returned: %+v", created)
@@ -115,9 +118,16 @@ func TestAuthGatingAndAgentScope(t *testing.T) {
 	if created.CreatedBy != "agent" {
 		t.Fatalf("created_by: %q", created.CreatedBy)
 	}
-	// ...but cannot list, edit, or delete
-	if w := req(h, "GET", "/api/links", "", agentHeaders()); w.Code != 401 {
-		t.Fatalf("agent list not refused: %d", w.Code)
+	// ...can list redacted rows (no target, no host)...
+	w = req(h, "GET", "/api/links", "", agentHeaders())
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"redacted":true`) ||
+		strings.Contains(w.Body.String(), "example.com") ||
+		strings.Contains(w.Body.String(), `"url"`) {
+		t.Fatalf("agent redacted list: %d %s", w.Code, w.Body)
+	}
+	// ...but cannot inspect, edit, or delete
+	if w := req(h, "GET", "/api/links/"+created.Code, "", agentHeaders()); w.Code != 401 {
+		t.Fatalf("agent get not refused: %d", w.Code)
 	}
 	if w := req(h, "PATCH", "/api/links/"+created.Code, `{"disabled":true}`, agentHeaders()); w.Code != 401 {
 		t.Fatalf("agent patch not refused: %d", w.Code)
@@ -225,7 +235,7 @@ func TestHealthAndAuthStatus(t *testing.T) {
 }
 
 // api-host surface (api.casuconsulto.click/go/...): same handlers,
-// agent token create-only by route, unauthenticated management
+// agent token create + list-redacted by route, unauthenticated management
 // refused, returned urls point at the go host, and resolve does
 // not live on the api host.
 func TestAPISurfaceAuthAndCreateRoundTrip(t *testing.T) {
@@ -264,9 +274,19 @@ func TestAPISurfaceAuthAndCreateRoundTrip(t *testing.T) {
 		created.IDURL != "https://go.casuconsulto.click/"+created.Code {
 		t.Fatalf("api create must return go-host urls: %+v", created)
 	}
-	// agent token stays create-only on this surface too
+	// agent list is redacted on this surface too; q matches
+	// code/slug only, never the target (no search oracle)
+	if w := apiReq("GET", "/go/links?q=frag", "", agentHeaders()); w.Code != 200 ||
+		strings.Contains(w.Body.String(), "api-test") {
+		t.Fatalf("api agent list q oracle: %d %s", w.Code, w.Body)
+	}
+	if w := apiReq("GET", "/go/links?q=api-test", "", agentHeaders()); w.Code != 200 ||
+		!strings.Contains(w.Body.String(), `"slug":"api-test"`) ||
+		strings.Contains(w.Body.String(), "example.com") {
+		t.Fatalf("api agent redacted list: %d %s", w.Code, w.Body)
+	}
+	// inspect/edit/delete stay session-only on this surface too
 	for _, tc := range []struct{ method, path, body string }{
-		{"GET", "/go/links", ""},
 		{"GET", "/go/links/" + created.Code, ""},
 		{"PATCH", "/go/links/" + created.Code, `{"disabled":true}`},
 		{"DELETE", "/go/links/" + created.Code, ""},
@@ -300,5 +320,32 @@ func TestAPISurfaceAuthAndCreateRoundTrip(t *testing.T) {
 	}
 	if w := req(h, "GET", "/api-test", "", nil); w.Code != 410 {
 		t.Fatalf("disabled resolve: %d", w.Code)
+	}
+}
+
+// deleted links stay in the agent's redacted list as tombstone
+// state (name + state only, target purged and never serialized).
+func TestAgentListTombstoneRedacted(t *testing.T) {
+	_, h := testServer(t)
+	w := req(h, "POST", "/api/links",
+		`{"url":"https://example.com/gone?x=secret#frag","slug":"gone-link"}`,
+		agentHeaders())
+	var created linkView
+	_ = json.Unmarshal(w.Body.Bytes(), &created)
+	lw := req(h, "POST", "/api/auth", `{"passcode":"test-passcode"}`, nil)
+	sess := map[string]string{"Cookie": strings.Split(lw.Header().Get("Set-Cookie"), ";")[0]}
+	if w := req(h, "DELETE", "/api/links/"+created.Code, "", sess); w.Code != 200 {
+		t.Fatalf("session delete: %d %s", w.Code, w.Body)
+	}
+	w = req(h, "GET", "/api/links?q=gone-link", "", agentHeaders())
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"state":"deleted"`) ||
+		strings.Contains(w.Body.String(), "example.com") ||
+		strings.Contains(w.Body.String(), "secret") {
+		t.Fatalf("agent tombstone list: %d %s", w.Code, w.Body)
+	}
+	// session list still excludes tombstones and keeps targets
+	w = req(h, "GET", "/api/links", "", sess)
+	if strings.Contains(w.Body.String(), "gone-link") {
+		t.Fatalf("session list must exclude tombstones: %s", w.Body)
 	}
 }

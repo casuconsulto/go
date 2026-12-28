@@ -4,7 +4,7 @@ package main
 // (never a shared apex), residentKey required, transports
 // [internal, hybrid], passcode bootstrap/fallback, enrollment
 // session-only, fail closed when unconfigured. the agent token is
-// self-minted, scoped by route to link creation only.
+// self-minted, scoped by route to link creation + redacted list.
 
 import (
 	"crypto/hmac"
@@ -206,7 +206,9 @@ func isHTTPS(r *http.Request) bool {
 }
 
 // agentOK: bearer token, constant-time, fail closed when unset.
-// scope is enforced by route: only POST /api/links accepts it.
+// scope is enforced by route: POST /api/links (create, redacted
+// response) and GET /api/links (redacted rows) accept it; inspect,
+// edit, disable, delete stay oz-session only.
 func (a *auth) agentOK(r *http.Request) bool {
 	if a.agentToken == "" {
 		return false

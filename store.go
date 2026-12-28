@@ -26,6 +26,7 @@ type link struct {
 	ExpiresAt  int64  `json:"expires_at,omitempty"`
 	Hits       int64  `json:"hits"`
 	LastHitAt  int64  `json:"last_hit_at,omitempty"`
+	DeletedAt  int64  `json:"deleted_at,omitempty"`
 }
 
 var (
@@ -171,13 +172,15 @@ func (s *store) create(rawURL, slug, createdBy string, expiresAt int64) (*link, 
 }
 
 const linkCols = `id, code, COALESCE(slug,''), url, created_at, created_by,
-	disabled, COALESCE(expires_at,0), hits, COALESCE(last_hit_at,0)`
+	disabled, COALESCE(expires_at,0), hits, COALESCE(last_hit_at,0),
+	COALESCE(deleted_at,0)`
 
 func scanLink(row interface{ Scan(...any) error }) (*link, error) {
 	var l link
 	var disabled int
 	err := row.Scan(&l.ID, &l.Code, &l.Slug, &l.URL, &l.CreatedAt,
-		&l.CreatedBy, &disabled, &l.ExpiresAt, &l.Hits, &l.LastHitAt)
+		&l.CreatedBy, &disabled, &l.ExpiresAt, &l.Hits, &l.LastHitAt,
+		&l.DeletedAt)
 	if err == sql.ErrNoRows {
 		return nil, errNotFound
 	}
@@ -203,19 +206,39 @@ func (s *store) byName(name string) (*link, error) {
 }
 
 func (s *store) list(q string, limit int) ([]*link, error) {
+	return s.listScoped(q, limit, false, true)
+}
+
+// listRedacted is the agent-token read: tombstones included (state
+// is metadata), search matches code/slug only — never the target,
+// so q cannot be used as an oracle against stored urls.
+func (s *store) listRedacted(q string, limit int) ([]*link, error) {
+	return s.listScoped(q, limit, true, false)
+}
+
+func (s *store) listScoped(q string, limit int, includeDeleted, searchURL bool) ([]*link, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 200
+	}
+	where := "deleted_at IS NULL"
+	if includeDeleted {
+		where = "1=1"
 	}
 	var rows *sql.Rows
 	var err error
 	if q == "" {
 		rows, err = s.db.Query(`SELECT `+linkCols+
-			` FROM links WHERE deleted_at IS NULL ORDER BY created_at DESC, id DESC LIMIT ?`, limit)
+			` FROM links WHERE `+where+` ORDER BY created_at DESC, id DESC LIMIT ?`, limit)
+	} else if searchURL {
+		like := "%" + q + "%"
+		rows, err = s.db.Query(`SELECT `+linkCols+` FROM links
+			WHERE `+where+` AND (code LIKE ? OR slug LIKE ? OR url LIKE ?)
+			ORDER BY created_at DESC, id DESC LIMIT ?`, like, like, like, limit)
 	} else {
 		like := "%" + q + "%"
 		rows, err = s.db.Query(`SELECT `+linkCols+` FROM links
-			WHERE deleted_at IS NULL AND (code LIKE ? OR slug LIKE ? OR url LIKE ?)
-			ORDER BY created_at DESC, id DESC LIMIT ?`, like, like, like, limit)
+			WHERE `+where+` AND (code LIKE ? OR slug LIKE ?)
+			ORDER BY created_at DESC, id DESC LIMIT ?`, like, like, limit)
 	}
 	if err != nil {
 		return nil, err

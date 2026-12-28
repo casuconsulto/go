@@ -10,11 +10,14 @@ disposable links). spec in
 - main.go / store.go / validate.go: resolve + management api,
   sqlite wal store, shared code/slug namespace.
 - auth.go / webauthn.go: per-host passkey rp + passcode fallback,
-  create-scoped agent token.
+  agent token scoped create + list-redacted.
 - public/: embedded management page (panes: new/links/settings),
   vendored casu themes/fonts, og card.
 - api: api.casuconsulto.click/go/... (preview /go-preview/...),
-  same handlers/auth, agent token create-only, no resolve there.
+  same handlers/auth, agent token create + list-redacted
+  (targets never serialized to it), no resolve there.
+- surfaces: `casu go create|list|doctor`; casu-mcp `go` module
+  (`go_create|go_list|go_doctor`, full grant only).
 - deploy: deploy-budget registry entry `go`, service + preview
   channels, socket-activated on ec2 (canonical :8154, preview
   :8153). db + passkeys in data/ per instance on box.
