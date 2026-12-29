@@ -139,3 +139,14 @@ entry; the preview build is socket-activated on the cloud box.
 rollback is removing the registry entry, caddy snippet, units, and
 `/srv/projects/go-preview`; the link database lives in its `data/`
 directory, outside the synced binary.
+
+## glossary
+
+| term | meaning |
+|---|---|
+| casu | the org's infrastructure/registry tool |
+| preview | the pre-production deployment used to check changes |
+| estate | the whole set of projects and servers |
+| oz | the maintainer |
+| tacitus | the maintainer's AI agent |
+| la.* | modules of the local agent (the program on the maintainer's own machine) |
