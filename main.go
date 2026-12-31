@@ -2,17 +2,17 @@
 //
 // every link gets a generated 8-char base62 code (la.playa pattern)
 // plus an optional custom slug alias; both forms resolve to the same
-// destination and share state. creation and management are oz-only
-// (per-host passkey + passcode, or an agent token scoped to
-// create + redacted list);
-// resolving is public. targets are stored byte-exact so query and
-// fragment payloads round-trip untouched into the 302 Location.
+// destination and share state. creation and management need a
+// unified-auth session (auth.casuconsulto.click, oidc-lite; scopes
+// go:links:create/read/manage) or the agent token scoped to
+// create + redacted list; resolving is public. targets are stored
+// byte-exact so query and fragment payloads round-trip untouched
+// into the 302 Location.
 package main
 
 import (
 	"embed"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io/fs"
 	"log"
@@ -59,27 +59,36 @@ func main() {
 	}
 	defer st.close()
 
-	authPath := envOr("GO_AUTH_STORE", "data/passkeys.json")
-	astore, aerr := loadAuthStore(authPath)
-	if aerr != nil {
-		log.Printf("auth store: %v (management fails closed)", aerr)
+	apiPrefix := envOr("GO_API_PREFIX", "/go")
+	// unified-auth client: prod and preview are separate clients
+	// on the one IdP; the api prefix names which deployment this
+	// is, env overrides win. secret var per clients.js.
+	clientID := envOr("AUTH_CLIENT_ID", "go")
+	redirectURI := "https://go.casuconsulto.click/auth/callback"
+	secretVar := "AUTH_CLIENT_GO_SECRET"
+	if apiPrefix == "/go-preview" {
+		clientID = envOr("AUTH_CLIENT_ID", "go-preview")
+		redirectURI = "https://go.preview.casuconsulto.click/auth/callback"
+		secretVar = "AUTH_CLIENT_GO_PREVIEW_SECRET"
 	}
-	origins := originAllowlist(envOr("GO_ORIGINS",
-		"https://go.preview.casuconsulto.click,https://go.casuconsulto.click"))
+	clientSecret := os.Getenv(secretVar)
+	if clientSecret == "" {
+		clientSecret = os.Getenv("AUTH_CLIENT_SECRET")
+	}
 	s := &server{
 		store: st,
 		auth: &auth{
+			issuer:       strings.TrimSuffix(envOr("AUTH_ISSUER", "https://auth.casuconsulto.click"), "/"),
+			clientID:     clientID,
+			clientSecret: clientSecret,
+			redirectURI:  envOr("AUTH_REDIRECT_URI", redirectURI),
 			secret:       os.Getenv("GO_SECRET"),
-			passcodeHash: os.Getenv("CASU_UI_PASSCODE_HASH"),
 			agentToken:   os.Getenv("GO_AGENT_TOKEN"),
-			origins:      origins,
-			store:        astore,
-			storeErr:     aerr,
 		},
 		tokenFile:  envOr("GO_TOKEN_FILE", ".deploy-token"),
 		limiter:    newRateLimiter(),
 		publicBase: strings.TrimSuffix(os.Getenv("GO_PUBLIC_BASE"), "/"),
-		apiPrefix:  envOr("GO_API_PREFIX", "/go"),
+		apiPrefix:  apiPrefix,
 	}
 	if s.apiPrefix != "/go" && s.apiPrefix != "/go-preview" {
 		log.Fatalf("GO_API_PREFIX must be /go or /go-preview, got %q", s.apiPrefix)
@@ -132,7 +141,7 @@ func main() {
 // /go-preview/... preview; caddy routes the prefix here with no
 // strip, estate pattern). the api surface is an adapter over the
 // same handlers/core — same auth scoping (agent token create +
-// list-redacted by route, everything else oz session), same validation, rate
+// list-redacted by route, everything else session + scope), same validation, rate
 // limits, tombstones. resolve deliberately does not live on the
 // api host: short links resolve on the go host only.
 func (s *server) routes() *http.ServeMux {
@@ -143,12 +152,13 @@ func (s *server) routes() *http.ServeMux {
 		w.Header().Set("Content-Type", "text/plain")
 		_, _ = w.Write([]byte("User-agent: *\nDisallow: /\n"))
 	})
-	// auth
+	// auth: unified-auth oidc-lite (auth.go). no passcode, no
+	// per-host passkey ceremony, old go_session never accepted.
 	mux.HandleFunc("GET /login", s.page)
+	mux.HandleFunc("GET /auth/login", s.authLogin)
+	mux.HandleFunc("GET /auth/callback", s.authCallback)
 	mux.HandleFunc("GET /api/auth", s.authStatus)
-	mux.HandleFunc("POST /api/auth", s.passcodeLogin)
 	mux.HandleFunc("POST /api/auth/logout", s.logout)
-	mux.HandleFunc("POST /api/auth/passkey", s.passkey)
 	// management api (session; agent token create + list-redacted)
 	mux.HandleFunc("POST /api/links", s.createLink)
 	mux.HandleFunc("GET /api/links", s.listLinks)
@@ -221,8 +231,10 @@ func (s *server) deployToken(w http.ResponseWriter, r *http.Request) {
 // page serves the single management/login page; app.js renders the
 // right pane from session state. unauthenticated root goes to login.
 func (s *server) page(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path == "/" && !s.auth.sessionOK(r) {
-		http.Redirect(w, r, "/login", http.StatusSeeOther)
+	if s.auth.sessionFrom(r) == nil {
+		// unauthed: straight to the IdP (silent re-authorize
+		// against a live IdP session makes this one hop)
+		http.Redirect(w, r, "/auth/login", http.StatusSeeOther)
 		return
 	}
 	b, err := publicFS.ReadFile("public/index.html")
@@ -404,28 +416,6 @@ func (s *server) viewRedacted(r *http.Request, l *link) redactedLinkView {
 	}
 }
 
-// requireSession gates management; cookie posts need same-origin.
-func (s *server) requireSession(w http.ResponseWriter, r *http.Request) bool {
-	if !s.auth.configured() {
-		writeErr(w, 503, "auth not configured")
-		return false
-	}
-	if !s.auth.sessionOK(r) {
-		writeErr(w, 401, "login required")
-		return false
-	}
-	if r.Method != http.MethodGet {
-		origin := r.Header.Get("Origin")
-		if origin != "" {
-			if _, _, ok := s.auth.rpFor(r); !ok {
-				writeErr(w, 403, "bad origin")
-				return false
-			}
-		}
-	}
-	return true
-}
-
 type createReq struct {
 	URL       string `json:"url"`
 	Slug      string `json:"slug"`
@@ -436,8 +426,11 @@ func (s *server) createLink(w http.ResponseWriter, r *http.Request) {
 	by := ""
 	if s.auth.agentOK(r) {
 		by = "agent"
-	} else if s.requireSession(w, r) {
-		by = "oz"
+	} else if sess, ok := s.requireScope(w, r, scopeCreate); ok {
+		by = sess.username
+		if by == "" {
+			by = sess.principal
+		}
 	} else {
 		return
 	}
@@ -482,11 +475,15 @@ func (s *server) createLink(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 201, s.view(r, l))
 }
 
-// listLinks: oz session gets full rows (targets included, it is
-// his ui); the agent token gets redacted rows only. search q
+// listLinks: a read-scope session gets full rows (targets included); the agent token gets redacted rows only. search q
 // matches code/slug for the agent, code/slug/url for the session.
 func (s *server) listLinks(w http.ResponseWriter, r *http.Request) {
-	if s.auth.configured() && s.auth.sessionOK(r) {
+	if sess := s.auth.sessionFrom(r); sess != nil {
+		if !sess.hasScope(scopeRead) {
+			audit(sess.principal, scopeRead, "denied")
+			writeErr(w, 403, "missing scope "+scopeRead)
+			return
+		}
 		links, err := s.store.list(r.URL.Query().Get("q"), 200)
 		if err != nil {
 			writeErr(w, 500, "store error")
@@ -512,13 +509,13 @@ func (s *server) listLinks(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"links": out, "redacted": true})
 		return
 	}
-	s.requireSession(w, r) // writes the refusal
+	s.requireScope(w, r, scopeRead) // writes the refusal
 }
 
 // getLink inspects one link by code or slug, target included.
 // session only: the agent token's read is the redacted list.
 func (s *server) getLink(w http.ResponseWriter, r *http.Request) {
-	if !s.requireSession(w, r) {
+	if _, ok := s.requireScope(w, r, scopeRead); !ok {
 		return
 	}
 	l, err := s.store.byName(r.PathValue("code"))
@@ -541,7 +538,8 @@ type updateReq struct {
 }
 
 func (s *server) updateLink(w http.ResponseWriter, r *http.Request) {
-	if !s.requireSession(w, r) {
+	sess, ok := s.requireScope(w, r, scopeManage)
+	if !ok {
 		return
 	}
 	var req updateReq
@@ -571,6 +569,7 @@ func (s *server) updateLink(w http.ResponseWriter, r *http.Request) {
 	if expSet {
 		exp = *req.ExpiresAt
 	}
+	audit(sess.principal, scopeManage, "update "+r.PathValue("code"))
 	l, err := s.store.update(r.PathValue("code"), raw, slugSet, slug,
 		req.Disabled, expSet, exp)
 	if err == errNotFound {
@@ -589,9 +588,11 @@ func (s *server) updateLink(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) deleteLink(w http.ResponseWriter, r *http.Request) {
-	if !s.requireSession(w, r) {
+	sess, ok := s.requireScope(w, r, scopeManage)
+	if !ok {
 		return
 	}
+	audit(sess.principal, scopeManage, "delete "+r.PathValue("code"))
 	err := s.store.delete(r.PathValue("code"))
 	if err == errNotFound {
 		writeErr(w, 404, "no such link")
@@ -607,261 +608,36 @@ func (s *server) deleteLink(w http.ResponseWriter, r *http.Request) {
 // --- auth endpoints ---
 
 func (s *server) authStatus(w http.ResponseWriter, r *http.Request) {
-	enrolled := map[string]int{}
-	if s.auth.store != nil {
-		s.auth.store.mu.Lock()
-		for _, c := range s.auth.store.creds {
-			enrolled[c.RP]++
-		}
-		s.auth.store.mu.Unlock()
+	out := map[string]any{
+		"configured": s.auth.configured(),
+		"issuer":     s.auth.issuer,
+		"client_id":  s.auth.clientID,
+		"logged_in":  false,
 	}
-	writeJSON(w, 200, map[string]any{
-		"configured":     s.auth.configured(),
-		"enrolled_by_rp": enrolled,
-		"rp_id":          "per-host",
-		"logged_in":      s.auth.sessionOK(r),
-	})
-}
-
-func (s *server) passcodeLogin(w http.ResponseWriter, r *http.Request) {
-	if !s.auth.configured() {
-		writeErr(w, 503, "auth not configured")
-		return
+	if sess := s.auth.sessionFrom(r); sess != nil {
+		out["logged_in"] = true
+		out["principal"] = sess.principal
+		out["username"] = sess.username
+		out["scopes"] = sess.scopes
+		out["csrf"] = sess.csrf
 	}
-	if !s.limiter.allow("passcode:"+clientIP(r), 10, 5*time.Minute) {
-		writeErr(w, 429, "too many tries")
-		return
-	}
-	var req struct {
-		Passcode string `json:"passcode"`
-	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
-		writeErr(w, 400, "bad json")
-		return
-	}
-	if !s.auth.passcodeOK(req.Passcode) {
-		writeErr(w, 401, "wrong passcode")
-		return
-	}
-	s.auth.setSession(w, r)
-	writeJSON(w, 200, map[string]bool{"ok": true})
+	writeJSON(w, 200, out)
 }
 
 func (s *server) logout(w http.ResponseWriter, r *http.Request) {
+	if sess := s.auth.sessionFrom(r); sess != nil {
+		if !s.auth.csrfOK(r, sess) {
+			writeErr(w, 403, "csrf token required")
+			return
+		}
+		audit(sess.principal, "logout", "ok")
+		s.auth.destroySession(r)
+	}
+	http.SetCookie(w, &http.Cookie{Name: sessionCookieName, Value: "",
+		Path: "/", MaxAge: -1, HttpOnly: true, Secure: true,
+		SameSite: http.SameSiteLaxMode})
 	http.SetCookie(w, &http.Cookie{Name: "go_session", Value: "",
-		Path: "/", MaxAge: -1, HttpOnly: true,
-		SameSite: http.SameSiteStrictMode, Secure: isHTTPS(r)})
+		Path: "/", MaxAge: -1, HttpOnly: true, Secure: true,
+		SameSite: http.SameSiteLaxMode})
 	writeJSON(w, 200, map[string]bool{"ok": true})
-}
-
-type passkeyReq struct {
-	Action     string `json:"action"`
-	ID         string `json:"id"`
-	RawID      string `json:"rawId"`
-	Response   struct {
-		ClientDataJSON    string `json:"clientDataJSON"`
-		AttestationObject string `json:"attestationObject"`
-		AuthenticatorData string `json:"authenticatorData"`
-		Signature         string `json:"signature"`
-	} `json:"response"`
-	Transports []string `json:"transports"`
-}
-
-func (s *server) passkey(w http.ResponseWriter, r *http.Request) {
-	if !s.auth.configured() {
-		writeErr(w, 503, "auth not configured")
-		return
-	}
-	origin, rp, ok := s.auth.rpFor(r)
-	if !ok {
-		writeErr(w, 403, "unknown origin")
-		return
-	}
-	var req passkeyReq
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 65536)).Decode(&req); err != nil {
-		writeErr(w, 400, "bad json")
-		return
-	}
-	switch req.Action {
-	case "login-options":
-		writeJSON(w, 200, map[string]any{
-			"challenge":        b64urlEncode([]byte(s.auth.mintChallenge("login", rp))),
-			"rpId":             rp,
-			"allowCredentials": []any{},
-			"userVerification": "preferred",
-			"timeout":          120000,
-		})
-	case "register-options":
-		if !s.auth.sessionOK(r) {
-			writeErr(w, 401, "login required to enroll")
-			return
-		}
-		exclude := []any{}
-		for _, c := range s.auth.store.byRP(rp) {
-			tr := c.Transports
-			if len(tr) == 0 {
-				tr = []string{"internal", "hybrid"}
-			}
-			exclude = append(exclude, map[string]any{
-				"type": "public-key", "id": c.ID, "transports": tr})
-		}
-		writeJSON(w, 200, map[string]any{
-			"challenge": b64urlEncode([]byte(s.auth.mintChallenge("register", rp))),
-			"rp":        map[string]string{"id": rp, "name": rp},
-			"user": map[string]string{
-				"id":          b64urlEncode(userHandle(rp)),
-				"name":        "oz@" + rp,
-				"displayName": "oz@" + rp,
-			},
-			"pubKeyCredParams": []map[string]any{
-				{"type": "public-key", "alg": -7},
-				{"type": "public-key", "alg": -8},
-				{"type": "public-key", "alg": -257},
-			},
-			"authenticatorSelection": map[string]any{
-				"residentKey": "required", "requireResidentKey": true,
-				"userVerification": "preferred",
-			},
-			"excludeCredentials": exclude,
-			"attestation":        "none",
-			"timeout":            120000,
-		})
-	case "register":
-		if !s.auth.sessionOK(r) {
-			writeErr(w, 401, "login required to enroll")
-			return
-		}
-		if err := s.passkeyRegister(origin, rp, req); err != nil {
-			writeErr(w, 400, err.Error())
-			return
-		}
-		writeJSON(w, 200, map[string]bool{"ok": true})
-	case "login":
-		if !s.limiter.allow("passkey:"+clientIP(r), 20, 5*time.Minute) {
-			writeErr(w, 429, "too many tries")
-			return
-		}
-		if err := s.passkeyLogin(origin, rp, req); err != nil {
-			writeErr(w, 401, err.Error())
-			return
-		}
-		s.auth.setSession(w, r)
-		writeJSON(w, 200, map[string]bool{"ok": true})
-	case "list":
-		if !s.auth.sessionOK(r) {
-			writeErr(w, 401, "login required")
-			return
-		}
-		out := []map[string]any{}
-		for _, c := range s.auth.store.byRP(rp) {
-			out = append(out, map[string]any{
-				"id": c.ID, "created_at": c.CreatedAt})
-		}
-		writeJSON(w, 200, map[string]any{"credentials": out, "rp": rp})
-	case "remove":
-		if !s.auth.sessionOK(r) {
-			writeErr(w, 401, "login required")
-			return
-		}
-		if !s.auth.store.remove(rp, req.ID) {
-			writeErr(w, 404, "no such credential")
-			return
-		}
-		writeJSON(w, 200, map[string]bool{"ok": true})
-	default:
-		writeErr(w, 400, "unknown action")
-	}
-}
-
-func (s *server) passkeyRegister(origin, rp string, req passkeyReq) error {
-	cdRaw, err := b64urlDecode(req.Response.ClientDataJSON)
-	if err != nil {
-		return errors.New("bad clientDataJSON encoding")
-	}
-	if err := s.auth.checkClientData(cdRaw, "webauthn.create", "register", origin, rp); err != nil {
-		return err
-	}
-	attRaw, err := b64urlDecode(req.Response.AttestationObject)
-	if err != nil {
-		return errors.New("bad attestationObject encoding")
-	}
-	v, err := cborDecode(attRaw)
-	if err != nil {
-		return err
-	}
-	m, ok := v.(map[any]any)
-	if !ok {
-		return errors.New("attestation is not a map")
-	}
-	if fmt, _ := m["fmt"].(string); fmt != "none" {
-		return errors.New("only attestation none is accepted")
-	}
-	authDataRaw, _ := m["authData"].([]byte)
-	ad, err := parseAuthData(authDataRaw)
-	if err != nil {
-		return err
-	}
-	if err := checkAuthData(ad, rp); err != nil {
-		return err
-	}
-	if ad.credID == nil || ad.publicKey == nil {
-		return errors.New("no attested credential")
-	}
-	sk, err := storedFromKey(ad.publicKey, ad.alg)
-	if err != nil {
-		return err
-	}
-	tr := req.Transports
-	if len(tr) == 0 {
-		tr = []string{"internal", "hybrid"}
-	}
-	return s.auth.store.add(credential{
-		ID: b64urlEncode(ad.credID), RP: rp, Key: sk,
-		Counter: ad.counter, Transports: tr, CreatedAt: time.Now().Unix(),
-	})
-}
-
-func (s *server) passkeyLogin(origin, rp string, req passkeyReq) error {
-	cred := s.auth.store.find(rp, req.ID)
-	if cred == nil {
-		return errors.New("unknown credential")
-	}
-	cdRaw, err := b64urlDecode(req.Response.ClientDataJSON)
-	if err != nil {
-		return errors.New("bad clientDataJSON encoding")
-	}
-	if err := s.auth.checkClientData(cdRaw, "webauthn.get", "login", origin, rp); err != nil {
-		return err
-	}
-	adRaw, err := b64urlDecode(req.Response.AuthenticatorData)
-	if err != nil {
-		return errors.New("bad authenticatorData encoding")
-	}
-	ad, err := parseAuthData(adRaw)
-	if err != nil {
-		return err
-	}
-	if err := checkAuthData(ad, rp); err != nil {
-		return err
-	}
-	sig, err := b64urlDecode(req.Response.Signature)
-	if err != nil {
-		return errors.New("bad signature encoding")
-	}
-	pub, err := keyFromStored(cred.Key)
-	if err != nil {
-		return err
-	}
-	cdHash := sha256Of(cdRaw)
-	signed := append(append([]byte(nil), adRaw...), cdHash...)
-	if err := verifySignature(pub, cred.Key.Alg, signed, sig); err != nil {
-		return err
-	}
-	if ad.counter > 0 && cred.Counter > 0 && ad.counter <= cred.Counter {
-		return errors.New("counter regression refused")
-	}
-	if ad.counter > cred.Counter {
-		s.auth.store.setCounter(rp, cred.ID, ad.counter)
-	}
-	return nil
 }

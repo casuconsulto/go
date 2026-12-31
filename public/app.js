@@ -1,21 +1,14 @@
 'use strict';
 const $ = (s) => document.querySelector(s);
 
-function b64urlToBuf(s) {
-  const pad = '='.repeat((4 - (s.length % 4)) % 4);
-  const raw = atob(s.replace(/-/g, '+').replace(/_/g, '/') + pad);
-  return Uint8Array.from(raw, (c) => c.charCodeAt(0)).buffer;
-}
-function bufToB64url(buf) {
-  let raw = '';
-  for (const b of new Uint8Array(buf)) raw += String.fromCharCode(b);
-  return btoa(raw).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
-
 async function api(path, opts = {}) {
   const res = await fetch(path, {
-    headers: { 'content-type': 'application/json' },
     ...opts,
+    headers: {
+      'content-type': 'application/json',
+      ...(csrfToken ? { 'x-csrf-token': csrfToken } : {}),
+      ...(opts.headers || {}),
+    },
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || ('http ' + res.status));
@@ -56,50 +49,9 @@ for (const t of document.querySelectorAll('.tab')) {
 }
 
 // --- login ---
-$('#passcode-form').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  try {
-    await api('/api/auth', {
-      method: 'POST',
-      body: JSON.stringify({ passcode: $('#passcode').value }),
-    });
-    location.href = '/';
-  } catch (err) {
-    $('#login-status').textContent = err.message;
-  }
-});
-
-$('#passkey-login').addEventListener('click', async () => {
-  try {
-    const opts = await api('/api/auth/passkey', {
-      method: 'POST', body: JSON.stringify({ action: 'login-options' }),
-    });
-    const cred = await navigator.credentials.get({
-      publicKey: {
-        challenge: b64urlToBuf(opts.challenge),
-        rpId: opts.rpId,
-        allowCredentials: [],
-        userVerification: opts.userVerification,
-        timeout: opts.timeout,
-      },
-    });
-    await api('/api/auth/passkey', {
-      method: 'POST',
-      body: JSON.stringify({
-        action: 'login',
-        id: bufToB64url(cred.rawId),
-        response: {
-          clientDataJSON: bufToB64url(cred.response.clientDataJSON),
-          authenticatorData: bufToB64url(cred.response.authenticatorData),
-          signature: bufToB64url(cred.response.signature),
-        },
-      }),
-    });
-    location.href = '/';
-  } catch (err) {
-    $('#login-status').textContent = err.message;
-  }
-});
+// unified auth: the server redirects unauthed pages to
+// /auth/login -> auth.casuconsulto.click. no passcode form,
+// no per-host passkey ceremony here anymore.
 
 // --- create ---
 $('#create-form').addEventListener('submit', async (e) => {
@@ -214,87 +166,24 @@ function linkRow(link) {
 async function loadSettings() {
   try {
     const status = await api('/api/auth');
-    const enrolled = Object.entries(status.enrolled_by_rp || {})
-      .map(([rp, n]) => `${rp}: ${n}`).join(' · ') || 'none enrolled yet';
-    $('#auth-summary').textContent = 'passkeys — ' + enrolled;
-    const { credentials, rp } = await api('/api/auth/passkey', {
-      method: 'POST', body: JSON.stringify({ action: 'list' }),
-    });
-    const list = $('#cred-list');
-    list.replaceChildren();
-    for (const c of credentials) {
-      const row = document.createElement('div');
-      row.className = 'copy-row';
-      const label = document.createElement('span');
-      label.textContent = `${rp} · enrolled ${new Date(c.created_at * 1000).toLocaleDateString()}`;
-      const btn = document.createElement('button');
-      btn.textContent = 'remove';
-      btn.addEventListener('click', async () => {
-        if (!confirm('remove this passkey?')) return;
-        await api('/api/auth/passkey', {
-          method: 'POST',
-          body: JSON.stringify({ action: 'remove', id: c.id }),
-        });
-        loadSettings();
-      });
-      row.append(label, btn);
-      list.append(row);
-    }
+    $('#auth-summary').textContent = status.logged_in
+      ? `logged in as ${status.username || status.principal} · scopes: ${(status.scopes || []).join(' ')}`
+      : 'not logged in';
+    $('#settings-status').textContent = '';
   } catch (err) {
     $('#settings-status').textContent = err.message;
   }
 }
 
-$('#enroll').addEventListener('click', async () => {
-  try {
-    const opts = await api('/api/auth/passkey', {
-      method: 'POST', body: JSON.stringify({ action: 'register-options' }),
-    });
-    const cred = await navigator.credentials.create({
-      publicKey: {
-        challenge: b64urlToBuf(opts.challenge),
-        rp: opts.rp,
-        user: {
-          id: b64urlToBuf(opts.user.id),
-          name: opts.user.name,
-          displayName: opts.user.displayName,
-        },
-        pubKeyCredParams: opts.pubKeyCredParams,
-        authenticatorSelection: opts.authenticatorSelection,
-        excludeCredentials: opts.excludeCredentials.map((c) => ({
-          type: c.type, id: b64urlToBuf(c.id), transports: c.transports,
-        })),
-        attestation: opts.attestation,
-        timeout: opts.timeout,
-      },
-    });
-    await api('/api/auth/passkey', {
-      method: 'POST',
-      body: JSON.stringify({
-        action: 'register',
-        id: bufToB64url(cred.rawId),
-        transports: cred.response.getTransports ? cred.response.getTransports() : [],
-        response: {
-          clientDataJSON: bufToB64url(cred.response.clientDataJSON),
-          attestationObject: bufToB64url(cred.response.attestationObject),
-        },
-      }),
-    });
-    $('#settings-status').textContent = 'passkey enrolled ✓';
-    loadSettings();
-  } catch (err) {
-    $('#settings-status').textContent = err.message;
-  }
-});
-
 $('#logout').addEventListener('click', async () => {
   await api('/api/auth/logout', { method: 'POST', body: '{}' });
-  location.href = '/login';
+  location.href = '/auth/login';
 });
 
 // --- boot ---
 (async () => {
   const status = await api('/api/auth').catch(() => ({ logged_in: false }));
+  csrfToken = status.csrf || '';
   if (status.logged_in) {
     $('#tabs').hidden = false;
     showPane(location.pathname === '/login' ? 'new' : 'new');

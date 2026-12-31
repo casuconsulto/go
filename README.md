@@ -4,7 +4,7 @@ go is oz's url minifier: short links under `go.casuconsulto.click`.
 paste a long url, get back a short one you can actually send
 somewhere. canonical is live at `go.casuconsulto.click`; a separate
 preview instance runs at `go.preview.casuconsulto.click` with its
-own database, passkeys, and agent token — links created there are
+own database, unified-auth client, and agent token — links created there are
 disposable and never migrate to canonical.
 
 every link gets two names. the first is a generated 8-character
@@ -18,15 +18,18 @@ the moment. ids are case-sensitive; slugs are lowercase. the two
 namespaces are shared, so a slug can never collide with an existing
 id or slug, and a generated id never collides with a slug.
 
-only oz can create or manage links. resolving a link is public, but
-there is no public creation and this is not an open redirector.
-management sign-in is a passkey bound to the host itself, with a
-passcode as bootstrap and fallback. tacitus can also create links
-through a scoped agent token — create plus a redacted list
-(codes, both short urls, state, clicks; never a target, not
-even its host) and nothing else — so oz can paste a url in
-chat and get the short forms back. inspect, edit, disable, and
-delete stay oz-session only.
+only a scoped principal can create or manage links. resolving a
+link is public, but there is no public creation and this is not an
+open redirector. management sign-in is unified auth
+(auth.casuconsulto.click, oidc-lite code + PKCE; clients `go` /
+`go-preview`, scopes `go:links:create/read/manage` — create needs
+create, list/inspect need read, edit/disable/delete need manage).
+no local passcode or per-host passkey; the old `go_session` cookie
+is never accepted. tacitus can also create links through a scoped
+agent token — create plus a redacted list (codes, both short urls,
+state, clicks; never a target, not even its host) and nothing
+else — so oz can paste a url in chat and get the short forms back.
+inspect, edit, disable, and delete stay session + manage-scope only.
 
 targets are stored exactly as given. if the destination carries a
 query string or a fragment payload, both survive byte-exact into
@@ -44,9 +47,7 @@ by one sqlite database file in wal mode.
 ```sh
 go build -o go .
 GO_DB=data/go.db \
-GO_AUTH_STORE=data/passkeys.json \
-GO_SECRET=... \
-CASU_UI_PASSCODE_HASH=... \
+AUTH_CLIENT_GO_SECRET=... \
 GO_AGENT_TOKEN=... \
 ./go
 ```
@@ -54,18 +55,21 @@ GO_AGENT_TOKEN=... \
 it listens on `127.0.0.1:8153` by default (`HOST`/`PORT` to change),
 accepts systemd socket activation, and exits after ten idle minutes
 when `GO_IDLE_EXIT_SECONDS=600` is set, so the box loads nothing it
-does not need. management fails closed when the secret or passcode
-hash is missing; resolving keeps working.
+does not need. management fails closed when the client secret is missing; resolving keeps working.
 
 configuration, all by environment:
 
 - `GO_DB` — sqlite path (default `data/go.db`)
-- `GO_AUTH_STORE` — enrolled passkeys json (default `data/passkeys.json`)
-- `GO_SECRET` — session and challenge signing secret
-- `CASU_UI_PASSCODE_HASH` — sha256 hex of the management passcode
+- `AUTH_CLIENT_GO_SECRET` / `AUTH_CLIENT_GO_PREVIEW_SECRET` —
+  unified-auth client secret for this instance (chosen by
+  `GO_API_PREFIX`; `AUTH_CLIENT_SECRET` overrides either)
+- `AUTH_ISSUER` — IdP base (default `https://auth.casuconsulto.click`)
+- `AUTH_CLIENT_ID` / `AUTH_REDIRECT_URI` — client overrides
+  (defaults derive from `GO_API_PREFIX`)
+- `GO_SECRET` — pending-login cookie signing secret (falls back
+  to the client secret)
 - `GO_AGENT_TOKEN` — agent bearer token for tacitus, scoped
   create + list-redacted by route
-- `GO_ORIGINS` — comma-separated origins allowed for passkey ceremonies
 - `GO_PUBLIC_BASE` — resolve base used in returned link urls
   (`https://go.casuconsulto.click` canonical, preview host on preview)
 - `GO_API_PREFIX` — api-host prefix this instance serves
@@ -78,13 +82,13 @@ configuration, all by environment:
 two surfaces, same handlers and auth. on the go host under
 `/api/`, and on the api host under the estate prefix
 `https://api.casuconsulto.click/go/...` (preview instance:
-`/go-preview/...`). management endpoints need oz's session
-cookie, except create and list, which also accept the agent
+`/go-preview/...`). management endpoints need a unified-auth session
+cookie (mutations also need the `x-csrf-token` from `GET /api/auth`), except create and list, which also accept the agent
 token (`Authorization: Bearer …`). with the token, create
 returns the redacted view and list returns redacted rows —
 targets are never serialized to it, and list search matches
 code/slug only, never targets. inspect/edit/disable/delete
-are session-only on either surface.
+are session + scope only on either surface.
 
 | route (api host) | go-host twin | auth | does |
 |---|---|---|---|
@@ -119,7 +123,8 @@ slug and url validation, byte-exact query-plus-fragment
 round-tripping through create and resolve, auth gating and agent
 token scope on both surfaces (create + list-redacted, target
 never serialized to the token, search is not an oracle), disable/expiry/click counting, and a synthetic
-passkey register-and-login ceremony. `tests/contract.sh` runs the
+unified-auth flow against a synthetic IdP stub (redirect + PKCE,
+callback, scope matrix, csrf, old cookie refused). `tests/contract.sh` runs the
 same create-resolve-disable round trip against a live instance.
 
 ## layout
@@ -127,8 +132,8 @@ same create-resolve-disable round trip against a live instance.
 - `main.go` — routes, resolve, management api, rate limits, idle exit
 - `store.go` — sqlite schema and link storage
 - `validate.go` — slug and target validation, reserved names
-- `auth.go` — sessions, passcode, agent token, challenges
-- `webauthn.go` — minimal passkey verification (attestation none)
+- `auth.go` — unified-auth oidc-lite client, opaque sessions,
+  scope guards, csrf, agent token
 - `public/` — the management page, embedded in the binary
 - `tools/make-og.py` — regenerates the 1200×630 og card
 - `scripts/build-static.py` — stamped static fallback snapshot

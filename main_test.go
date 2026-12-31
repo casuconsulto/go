@@ -1,8 +1,6 @@
 package main
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -15,19 +13,16 @@ import (
 func testServer(t *testing.T) (*server, http.Handler) {
 	t.Helper()
 	st := testStore(t)
-	astore, err := loadAuthStore(filepath.Join(t.TempDir(), "passkeys.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	h := sha256.Sum256([]byte("test-passcode"))
+	idp := stubIdP(t)
 	s := &server{
 		store: st,
 		auth: &auth{
+			issuer:       idp.URL,
+			clientID:     "go",
+			clientSecret: "test-client-secret",
+			redirectURI:  "https://go.casuconsulto.click/auth/callback",
 			secret:       "test-secret",
-			passcodeHash: hex.EncodeToString(h[:]),
 			agentToken:   "test-agent-token",
-			origins:      originAllowlist("https://go.preview.casuconsulto.click"),
-			store:        astore,
 		},
 		tokenFile:  filepath.Join(t.TempDir(), ".deploy-token"),
 		limiter:    newRateLimiter(),
@@ -139,21 +134,10 @@ func TestAuthGatingAndAgentScope(t *testing.T) {
 	if w := req(h, "POST", "/api/links", `{"url":"https://example.com/"}`, map[string]string{"Authorization": "Bearer nope"}); w.Code != 401 {
 		t.Fatalf("bad token: %d", w.Code)
 	}
-	// passcode session can manage
-	w = req(h, "POST", "/api/auth", `{"passcode":"test-passcode"}`, nil)
-	if w.Code != 200 {
-		t.Fatalf("passcode login: %d %s", w.Code, w.Body)
-	}
-	cookie := w.Header().Get("Set-Cookie")
-	if !strings.Contains(cookie, "go_session=") || !strings.Contains(cookie, "HttpOnly") {
-		t.Fatalf("session cookie: %q", cookie)
-	}
-	sess := map[string]string{"Cookie": strings.Split(cookie, ";")[0]}
+	// unified-auth session with all scopes can manage
+	sess := loginAs(t, h, scopeCreate, scopeRead, scopeManage)
 	if w := req(h, "GET", "/api/links", "", sess); w.Code != 200 {
 		t.Fatalf("session list: %d", w.Code)
-	}
-	if w := req(h, "POST", "/api/auth", `{"passcode":"wrong"}`, nil); w.Code != 401 {
-		t.Fatalf("wrong passcode: %d", w.Code)
 	}
 }
 
@@ -229,7 +213,7 @@ func TestHealthAndAuthStatus(t *testing.T) {
 		t.Fatalf("healthz: %d %s", w.Code, w.Body)
 	}
 	w = req(h, "GET", "/api/auth", "", nil)
-	if !strings.Contains(w.Body.String(), `"rp_id":"per-host"`) {
+	if !strings.Contains(w.Body.String(), `"client_id":"go"`) {
 		t.Fatalf("auth status: %s", w.Body)
 	}
 }
@@ -306,12 +290,8 @@ func TestAPISurfaceAuthAndCreateRoundTrip(t *testing.T) {
 	if w := apiReq("GET", "/go", "", nil); w.Code != 404 {
 		t.Fatalf("api-host bare prefix must 404: %d", w.Code)
 	}
-	// session can inspect + disable through the api surface
-	lw := req(h, "POST", "/api/auth", `{"passcode":"test-passcode"}`, nil)
-	if lw.Code != 200 {
-		t.Fatalf("passcode login: %d %s", lw.Code, lw.Body)
-	}
-	sess := map[string]string{"Cookie": strings.Split(lw.Header().Get("Set-Cookie"), ";")[0]}
+	// scoped session can inspect + disable through the api surface
+	sess := loginAs(t, h, scopeCreate, scopeRead, scopeManage)
 	if w := apiReq("GET", "/go/links/"+created.Code, "", sess); w.Code != 200 {
 		t.Fatalf("api session get: %d %s", w.Code, w.Body)
 	}
@@ -332,8 +312,7 @@ func TestAgentListTombstoneRedacted(t *testing.T) {
 		agentHeaders())
 	var created linkView
 	_ = json.Unmarshal(w.Body.Bytes(), &created)
-	lw := req(h, "POST", "/api/auth", `{"passcode":"test-passcode"}`, nil)
-	sess := map[string]string{"Cookie": strings.Split(lw.Header().Get("Set-Cookie"), ";")[0]}
+	sess := loginAs(t, h, scopeCreate, scopeRead, scopeManage)
 	if w := req(h, "DELETE", "/api/links/"+created.Code, "", sess); w.Code != 200 {
 		t.Fatalf("session delete: %d %s", w.Code, w.Body)
 	}

@@ -229,13 +229,7 @@
 </header>
 <main>
   <section id="pane-login" hidden>
-    <button id="passkey-login" class="wide">unlock with passkey</button>
-    <form id="passcode-form">
-      <label>passcode
-        <input id="passcode" type="password" autocomplete="current-password" required>
-      </label>
-      <button class="wide" type="submit">unlock</button>
-    </form>
+    <a id="idp-login" class="wide" href="/auth/login">log in with casuconsulto auth</a>
     <p id="login-status" role="status" aria-live="polite"></p>
   </section>
 
@@ -266,8 +260,6 @@
 
   <section id="pane-settings" hidden>
     <p id="auth-summary" class="dim"></p>
-    <button id="enroll" class="wide">enroll passkey on this device</button>
-    <div id="cred-list"></div>
     <button id="logout" class="wide">log out</button>
     <p id="settings-status" role="status" aria-live="polite"></p>
   </section>
